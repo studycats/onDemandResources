@@ -1,5 +1,7 @@
 plugins/*.tgz
-src/ios/libplugin_onDemandResources.a
+ios/libplugin_onDemandResources.a
+ios/build/
+ios/BuiltPlugin/
 .idea/
 .gradle/
 build/

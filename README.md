@@ -1,12 +1,9 @@
-Sources for the plugin `plugin.onDemandResources`.
+# On-Demand Resources plugin (Studycat)
 
-Add following to your `build.settings` to use:
+Studycat-maintained Solar2D plugin. See **[STUDYCAT.md](STUDYCAT.md)** for build and upstream policy.
+
 ```lua
-{
-    plugins = {
-        "plugin.onDemandResources" = {
-            publisherId = "com.coronalabs",
-        },
-    },
+["plugin.onDemandResources"] = {
+    publisherId = "com.studycat.onDemandResources"
 }
 ```
