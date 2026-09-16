@@ -33,7 +33,8 @@ Removed from this fork (do not restore): official `plugins/2016.2841/` binaries,
 
 ## Native behaviour (Studycat)
 
-- Every `odr.request()` asks Apple (`conditionallyBeginAccessingResources` / `beginAccessingResources`). Do not skip on a sticky `requestSucceeded` flag.
+- `odr.request(tag, true)` always calls `beginAccessingResources`.
+- `odr.request(tag, false)` skips Apple if this wrapper already has `requestSucceeded` (calling `conditionallyBeginAccessingResources` on an in-access request often never completes). Otherwise it asks Apple.
 - `odr.release()` calls `endAccessingResources`, clears `requestSucceeded`, and drops the cached `NSBundleResourceRequest` so the next request creates a new one.
 
 ## Prefetch / install tags

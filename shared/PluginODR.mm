@@ -158,15 +158,29 @@ class PluginODR
 		[_req release];
 	}
 
-	// Always ask Apple. A cached requestSucceeded flag used to skip
-	// begin/conditionallyBeginAccessing after the first success, including
-	// after release(), which left Lua thinking a tag was ready when files
-	// had been evicted or failed integrity checks.
-	
+	// Do not call conditionallyBeginAccessing on a request that already
+	// succeeded beginAccessing. That completion often never fires, so
+	// post-download verify hangs (Lua: odr.request check with no odr.event).
+	// After release() the request is nil and requestSucceeded is NO, so the
+	// next check asks Apple again (the old sticky-ready bug).
+	if (!download && requestSucceeded)
+	{
+		NSLog(@"[ODR] check skip, already accessing tag=%@", tag);
+		library->DispatchResourceAvailable(tag, true, nil, self.instanceCallback);
+		return;
+	}
+
 	if (download)
 	{
+		NSLog(@"[ODR] beginAccessing tag=%@", tag);
 		[self.request beginAccessingResourcesWithCompletionHandler:^(NSError *error) {
 			[[NSOperationQueue mainQueue] addOperationWithBlock:^{
+				NSLog(@"[ODR] beginAccessing done tag=%@ ok=%d domain=%@ code=%ld desc=%@",
+					tag,
+					error == nil,
+					error.domain,
+					(long)error.code,
+					error.localizedDescription);
 				requestSucceeded = (error == nil);
 				library->DispatchResourceAvailable(self.request.tags.anyObject, requestSucceeded, error, self.instanceCallback);
 			}];
@@ -174,8 +188,10 @@ class PluginODR
 	}
 	else
 	{
+		NSLog(@"[ODR] conditionallyBegin tag=%@", tag);
 		[self.request conditionallyBeginAccessingResourcesWithCompletionHandler:^(BOOL resourcesAvailable) {
 			[[NSOperationQueue mainQueue] addOperationWithBlock:^{
+				NSLog(@"[ODR] conditionallyBegin done tag=%@ available=%d", tag, resourcesAvailable);
 				requestSucceeded = resourcesAvailable;
 				library->DispatchResourceAvailable(self.request.tags.anyObject, requestSucceeded, nil, self.instanceCallback);
 			}];
@@ -356,6 +372,7 @@ PluginODR::request( lua_State *L )
 			[library->fRequests setObject:requestWrapper forKey:tag];
 			[requestWrapper release]; // dictionary is holding to a reference
 		}
+		NSLog(@"[ODR] request tag=%@ download=%d", tag, download);
 		[requestWrapper performRequestWithTag:tag
 									 download:download
 						  andInstanceCallback:instanceListener
@@ -457,6 +474,7 @@ PluginODR::release( lua_State *L )
 		NSBundleResourceRequest *request = [wrapper request];
 		if (request)
 		{
+			NSLog(@"[ODR] release tag=%@", tag);
 			[request endAccessingResources];
 			wrapper.requestSucceeded = NO;
 			wrapper.request = nil;
