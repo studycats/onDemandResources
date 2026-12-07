@@ -29,6 +29,12 @@ static BOOL IsCompiled( NSString *path )
 	return [path hasSuffix:@".lua"];
 }
 
+// Xcode leaves hidden files out of an ODR asset pack: a path with a part that starts with a dot is never on disk
+static BOOL IsHidden( NSString *path )
+{
+	return [path hasPrefix:@"."] || [path rangeOfString:@"/."].location != NSNotFound;
+}
+
 // the sha256 of the file at path in lowercase hex, or nil when it cannot be read
 static NSString *Sha256Of( NSString *path )
 {
@@ -127,7 +133,7 @@ static NSDictionary *VerifyPack( NSString *marker, NSString *listPath, BOOL hash
 			encoding:NSASCIIStringEncoding] autorelease];
 		lineStart = end + 1;
 		if ( ! path || ! expected ) { malformed++; continue; }
-		if ( IsCompiled( path ) ) { skipped++; continue; }
+		if ( IsCompiled( path ) || IsHidden( path ) ) { skipped++; continue; }
 
 		checked++;
 		NSString *file = [root stringByAppendingPathComponent:path];
