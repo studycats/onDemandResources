@@ -10,6 +10,170 @@
 #include "CoronaEvent.h"
 
 #import <UIKit/UIKit.h>
+#import <CommonCrypto/CommonDigest.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// ----------------------------------------------------------------------------
+// The self-check (odr.verify): every file a pack's list names, looked at on disk off the main thread.
+
+// the sha256 of no bytes: a listed file with this hash is empty in the build too
+static NSString *const kEmptySha256 = @"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+// Solar2D compiles .lua into resource.car, so a pack's .lua files are never on disk
+static BOOL IsCompiled( NSString *path )
+{
+	return [path hasSuffix:@".lua"];
+}
+
+// Xcode leaves hidden files out of an ODR asset pack: a path with a part that starts with a dot is never on disk
+static BOOL IsHidden( NSString *path )
+{
+	return [path hasPrefix:@"."] || [path rangeOfString:@"/."].location != NSNotFound;
+}
+
+// the sha256 of the file at path in lowercase hex, or nil when it cannot be read
+static NSString *Sha256Of( NSString *path )
+{
+	int fd = open( path.fileSystemRepresentation, O_RDONLY );
+	if ( fd < 0 ) { return nil; }
+	CC_SHA256_CTX context;
+	CC_SHA256_Init( &context );
+	static const size_t kChunk = 262144;
+	char *chunk = (char *)malloc( kChunk );
+	BOOL failed = ( chunk == NULL );
+	while ( ! failed ) {
+		ssize_t count = read( fd, chunk, kChunk );
+		if ( count < 0 && errno == EINTR ) { continue; }
+		if ( count < 0 ) { failed = YES; break; }
+		if ( count == 0 ) { break; }
+		CC_SHA256_Update( &context, chunk, (CC_LONG)count );
+	}
+	free( chunk );
+	close( fd );
+	unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+	CC_SHA256_Final( digest, &context );
+	if ( failed ) { return nil; }
+	NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+	for ( int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++ ) { [hex appendFormat:@"%02x", digest[i]]; }
+	return hex;
+}
+
+static double MsSince( CFAbsoluteTime start )
+{
+	return ( CFAbsoluteTimeGetCurrent() - start ) * 1000.0;
+}
+
+// The pack's folder on disk: where NSBundle finds its marker (a path relative to the app's root), minus that path.
+// nil when the marker is not found or not where its path says, with *markerFound set to what NSBundle answered.
+static NSString *PackRoot( NSString *marker, NSString **markerFound )
+{
+	NSBundle *bundle = [NSBundle mainBundle];
+	NSString *folder = [marker stringByDeletingLastPathComponent];
+	NSString *found = [bundle pathForResource:marker.lastPathComponent ofType:nil
+		inDirectory:( folder.length ? folder : nil )];
+	if ( ! found ) { found = [bundle pathForResource:marker ofType:nil]; }
+	*markerFound = found;
+	NSString *suffix = [@"/" stringByAppendingString:marker];
+	if ( ! found || ! [found hasSuffix:suffix] ) { return nil; }
+	return [found substringToIndex:found.length - suffix.length];
+}
+
+// Checks every file the list at listPath names (lines `path NUL sha256hex LF`, paths relative to the app's root)
+// under the root the marker gives: missing, empty when the build's is not, and with hash a sha256 that differs.
+// Keeps at most limit names of each kind. Runs off the main thread.
+static NSDictionary *VerifyPack( NSString *marker, NSString *listPath, BOOL hash, NSUInteger limit )
+{
+	CFAbsoluteTime start = CFAbsoluteTimeGetCurrent();
+	NSMutableDictionary *result = [NSMutableDictionary dictionary];
+	result[@"hashed"] = @( hash );
+
+	NSString *markerFound = nil;
+	NSString *root = PackRoot( marker, &markerFound );
+	result[@"lookupMs"] = @( MsSince( start ) );
+	if ( markerFound ) { result[@"markerFound"] = markerFound; }
+	if ( ! root ) {
+		result[@"outcome"] = @"noRoot";
+		result[@"ms"] = @( MsSince( start ) );
+		return result;
+	}
+	result[@"root"] = root;
+
+	NSData *list = [NSData dataWithContentsOfFile:listPath];
+	if ( ! list ) {
+		result[@"outcome"] = @"noList";
+		result[@"ms"] = @( MsSince( start ) );
+		return result;
+	}
+
+	NSMutableArray *missing = [NSMutableArray array];
+	NSMutableArray *empty = [NSMutableArray array];
+	NSMutableArray *mismatch = [NSMutableArray array];
+	NSUInteger missingCount = 0, emptyCount = 0, mismatchCount = 0, checked = 0, skipped = 0, malformed = 0;
+	long long bytes = 0;
+
+	const char *data = (const char *)list.bytes;
+	NSUInteger length = list.length, lineStart = 0;
+	while ( lineStart < length ) {
+		const char *lineEnd = (const char *)memchr( data + lineStart, '\n', length - lineStart );
+		NSUInteger end = lineEnd ? (NSUInteger)( lineEnd - data ) : length;
+		const char *nul = (const char *)memchr( data + lineStart, '\0', end - lineStart );
+		if ( ! nul ) {
+			if ( end > lineStart ) { malformed++; }
+			lineStart = end + 1;
+			continue;
+		}
+		NSUInteger pathEnd = (NSUInteger)( nul - data );
+		NSString *path = [[[NSString alloc] initWithBytes:data + lineStart length:pathEnd - lineStart
+			encoding:NSUTF8StringEncoding] autorelease];
+		NSString *expected = [[[NSString alloc] initWithBytes:nul + 1 length:end - pathEnd - 1
+			encoding:NSASCIIStringEncoding] autorelease];
+		lineStart = end + 1;
+		if ( ! path || ! expected ) { malformed++; continue; }
+		if ( IsCompiled( path ) || IsHidden( path ) ) { skipped++; continue; }
+
+		checked++;
+		NSString *file = [root stringByAppendingPathComponent:path];
+		struct stat info;
+		if ( stat( file.fileSystemRepresentation, &info ) != 0 ) {
+			missingCount++;
+			if ( missing.count < limit ) { [missing addObject:path]; }
+			continue;
+		}
+		bytes += info.st_size;
+		if ( info.st_size == 0 && ! [expected isEqualToString:kEmptySha256] ) {
+			emptyCount++;
+			if ( empty.count < limit ) { [empty addObject:path]; }
+			continue;
+		}
+		if ( hash ) {
+			@autoreleasepool {
+				NSString *actual = Sha256Of( file );
+				if ( ! [expected isEqualToString:actual] ) {
+					mismatchCount++;
+					if ( mismatch.count < limit ) { [mismatch addObject:path]; }
+				}
+			}
+		}
+	}
+
+	result[@"outcome"] = ( missingCount + emptyCount + mismatchCount ) ? @"problems" : @"ok";
+	result[@"checked"] = @( checked );
+	result[@"skipped"] = @( skipped );
+	result[@"malformed"] = @( malformed );
+	result[@"bytes"] = @( bytes );
+	result[@"missingCount"] = @( missingCount );
+	result[@"emptyCount"] = @( emptyCount );
+	result[@"mismatchCount"] = @( mismatchCount );
+	result[@"missing"] = missing;
+	result[@"empty"] = empty;
+	result[@"mismatch"] = mismatch;
+	result[@"ms"] = @( MsSince( start ) );
+	return result;
+}
 
 // ----------------------------------------------------------------------------
 
@@ -83,9 +247,12 @@ class PluginODR
 		static int setPreservationPriority( lua_State *L );
 	
 		static int path( lua_State *L );
-	
+
+		static int verify( lua_State *L );
+
 	public:
 		void DispatchLowDiskWarning();
+		void DispatchVerify(NSString *tag, NSDictionary *result, CoronaLuaRef listener);
 		void DispatchResourceAvailable(NSString *tag, bool available, NSError* error, CoronaLuaRef instanceCallback);
 	
 	private:
@@ -253,6 +420,7 @@ PluginODR::Open( lua_State *L )
 		{"release", release },
 		
 		{"path", path},
+		{"verify", verify},
 
 		{ NULL, NULL }
 	};
@@ -742,6 +910,93 @@ PluginODR::path( lua_State *L )
 	}
 	
 	return results;
+}
+
+// [Lua] odr.verify( tag, markerPath, listPath [, { hash = bool, limit = n }], listener )
+// markerPath: the pack's marker, relative to the app's root, as the pack's list names its files.
+// listPath: the absolute path of the build's list of the pack. Call it while the tag is accessed.
+int
+PluginODR::verify( lua_State *L )
+{
+	NSString *tag = lua_type( L, 1 ) == LUA_TSTRING ? [NSString stringWithUTF8String:lua_tostring( L, 1 )] : nil;
+	NSString *marker = lua_type( L, 2 ) == LUA_TSTRING ? [NSString stringWithUTF8String:lua_tostring( L, 2 )] : nil;
+	NSString *listPath = lua_type( L, 3 ) == LUA_TSTRING ? [NSString stringWithUTF8String:lua_tostring( L, 3 )] : nil;
+	int index = 4;
+	BOOL hash = NO;
+	NSUInteger limit = 20;
+	if ( lua_type( L, index ) == LUA_TTABLE )
+	{
+		lua_getfield( L, index, "hash" );
+		hash = lua_toboolean( L, -1 );
+		lua_pop( L, 1 );
+		lua_getfield( L, index, "limit" );
+		if ( lua_type( L, -1 ) == LUA_TNUMBER && lua_tonumber( L, -1 ) >= 0 ) { limit = (NSUInteger)lua_tonumber( L, -1 ); }
+		lua_pop( L, 1 );
+		index++;
+	}
+	if ( ! [tag length] || ! [marker length] || ! [listPath length] || ! CoronaLuaIsListener( L, index, kEvent ) )
+	{
+		CoronaLuaWarning( L, "ERROR: odr.verify() - expects tag, markerPath, listPath, [options], listener" );
+		return 0;
+	}
+
+	CoronaLuaRef listener = CoronaLuaNewRef( L, index );
+	Self *library = ToLibrary( L );
+	library->fL = L;
+	NSLog( @"[ODR] verify tag=%@ marker=%@ hash=%d", tag, marker, hash );
+	dispatch_async( dispatch_get_global_queue( QOS_CLASS_UTILITY, 0 ), ^{
+		NSDictionary *result;
+		@autoreleasepool {
+			result = [VerifyPack( marker, listPath, hash, limit ) retain];
+		}
+		dispatch_async( dispatch_get_main_queue(), ^{
+			NSLog( @"[ODR] verify done tag=%@ outcome=%@ checked=%@ missing=%@ ms=%@", tag, result[@"outcome"],
+				result[@"checked"], result[@"missingCount"], result[@"ms"] );
+			library->DispatchVerify( tag, result, listener );
+			[result release];
+		} );
+	} );
+	return 0;
+}
+
+static void PushStringArray( lua_State *L, NSArray *strings )
+{
+	lua_createtable( L, (int)strings.count, 0 );
+	int i = 0;
+	for ( NSString *string in strings )
+	{
+		lua_pushstring( L, string.UTF8String );
+		lua_rawseti( L, -2, ++i );
+	}
+}
+
+void
+PluginODR::DispatchVerify(NSString *tag, NSDictionary *result, CoronaLuaRef listener)
+{
+	if ( ! fL || ! listener ) { return; }
+	lua_State *L = fL;
+
+	CoronaLuaNewEvent( L, kEvent );
+	lua_pushstring( L, "verify" );
+	lua_setfield( L, -2, CoronaEventTypeKey() );
+	lua_pushstring( L, tag.UTF8String );
+	lua_setfield( L, -2, "tag" );
+	lua_pushboolean( L, ! [result[@"outcome"] isEqualToString:@"ok"] );
+	lua_setfield( L, -2, CoronaEventIsErrorKey() );
+
+	for ( NSString *key in result )
+	{
+		id value = result[key];
+		if ( [value isKindOfClass:[NSString class]] ) { lua_pushstring( L, [value UTF8String] ); }
+		else if ( [value isKindOfClass:[NSArray class]] ) { PushStringArray( L, value ); }
+		else if ( [value isKindOfClass:[NSNumber class]] && strcmp( [value objCType], @encode( BOOL ) ) == 0 ) { lua_pushboolean( L, [value boolValue] ); }
+		else if ( [value isKindOfClass:[NSNumber class]] ) { lua_pushnumber( L, [value doubleValue] ); }
+		else { continue; }
+		lua_setfield( L, -2, key.UTF8String );
+	}
+
+	CoronaLuaDispatchEvent( L, listener, 0 );
+	CoronaLuaDeleteRef( L, listener );
 }
 
 void

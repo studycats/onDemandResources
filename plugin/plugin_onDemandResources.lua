@@ -18,5 +18,6 @@ lib.setDownloadPriority = defaultFunction
 lib.getPreservationPriority = defaultFunction
 lib.setPreservationPriority = defaultFunction
 lib.path = defaultFunction
+lib.verify = defaultFunction
 
 return lib
